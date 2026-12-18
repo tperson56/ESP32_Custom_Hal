@@ -10,6 +10,8 @@
 #include "drivers/Led.hpp"
 #include "drivers/Button.hpp"
 
+#include "core/DeviceRegistry.hpp"
+
 
 // Runs in task context, not interrupt context.
 void onButtonPressed(void* context)
@@ -57,6 +59,12 @@ extern "C" void app_main(void)
         &led
     );
 
+    DeviceRegistry registry;
+
+    configASSERT(
+        registry.registerButton(button)
+    );
+
     Timer heartbeat(
         "heartbeat",
         onTimerTick,
@@ -80,12 +88,7 @@ extern "C" void app_main(void)
                 case EventType::ButtonEdge:
                 case EventType::ButtonCheck:
                 {
-                    if (event.sourceId == button.id() &&
-                        event.generation == button.generation())
-                    {
-                        button.handleEvent(event);
-                    }
-
+                    registry.dispatch(event);
                     break;
                 }
 
@@ -126,4 +129,13 @@ extern "C" void app_main(void)
         }
 
     }
+    
+}
+
+void stopButton(
+    Button& button,
+    DeviceRegistry& registry)
+{
+    button.stop();
+    registry.unregisterButton(button.id());
 }

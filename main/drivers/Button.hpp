@@ -38,7 +38,7 @@ public:
     {
         esp_timer_create_args_t args = {};
         args.callback = &Button::debounceCallback;
-        args.arg = this;
+        args.arg = &callbackContext_;
         args.dispatch_method = ESP_TIMER_TASK;
         args.name = "button_debounce";
 
@@ -46,10 +46,23 @@ public:
             esp_timer_create(&args, &debounceTimer_)
         );
 
+        callbackContext_.queue = &queue_;
+        callbackContext_.deviceId = id_;
+
+        callbackContext_.generation.store(
+            generation(),
+            std::memory_order_relaxed
+        );
+
+        callbackContext_.enabled.store(
+            true,
+            std::memory_order_release
+        );
+
         gpio_.attachInterrupt(
             GPIO_INTR_ANYEDGE,
             &Button::isrHandler,
-            this
+            &callbackContext_
         );
     }
 
@@ -205,13 +218,26 @@ public:
 
         active_ = false;
 
-        // Disable and remove the GPIO interrupt handler.
-        gpio_.detachInterrupt();
+        // Prevent callbacks from publishing new events.
+        callbackContext_.enabled.store(
+            false,
+            std::memory_order_release
+        );
 
-        generation_.fetch_add(
-            1,
+        // Invalidate events belonging to this registration.
+        const uint32_t nextGeneration =
+            generation_.fetch_add(
+                1,
+                std::memory_order_relaxed
+            ) + 1;
+        
+        callbackContext_.generation.store(
+            nextGeneration,
             std::memory_order_relaxed
         );
+
+        // Disable and remove the GPIO interrupt handler.
+        gpio_.detachInterrupt();
 
         // Stop the debounce timer.
         if(debounceTimer_ != nullptr &&
@@ -237,19 +263,25 @@ public:
 private:
     static void isrHandler(void* arg)
     {
-        auto* button = static_cast<Button*>(arg);
+        auto* context = static_cast<CallbackContext*>(arg);
+
+        if(!context->enabled.load(
+            std::memory_order_acquire))
+        {
+            return;
+        }
 
         Event event{
             EventType::ButtonEdge,
-            button->id_,
-            button->generation_.load(
+            context->deviceId,
+            context->generation.load(
                 std::memory_order_relaxed
             )
         };
 
         BaseType_t taskWoken = pdFALSE;
 
-        button->queue_.sendFromISR(event, &taskWoken);
+        context->queue->sendFromISR(event, &taskWoken);
 
         if (taskWoken == pdTRUE)
         {
@@ -259,18 +291,33 @@ private:
 
     static void debounceCallback(void* arg)
     {
-        auto* button = static_cast<Button*>(arg);
+        auto* context = static_cast<CallbackContext*>(arg);
+
+        if(!context->enabled.load(
+            std::memory_order_acquire))
+            {
+                return;
+            }
         
         Event event{
             EventType::ButtonCheck,
-            button->id_,
-            button->generation_.load(
+            context->deviceId,
+            context->generation.load(
                 std::memory_order_relaxed
             )
         };
 
-        button->queue_.send(event);
+        context->queue->send(event);
     }
+
+    struct CallbackContext
+    {
+        EventQueue* queue = nullptr;
+        uint32_t deviceId = 0;
+
+        std::atomic<uint32_t> generation{1};
+        std::atomic<bool> enabled{false};
+    };
 
     Gpio gpio_;
     gpio_num_t pin_;
@@ -292,4 +339,6 @@ private:
 
     uint32_t id_ = 1;
     std::atomic<uint32_t> generation_{1};
+
+    CallbackContext callbackContext_;
 };

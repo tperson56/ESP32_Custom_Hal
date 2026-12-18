@@ -75,7 +75,7 @@ public:
         if(handle_ == nullptr){ return; }
 
         stop();
-        \
+        
         ESP_ERROR_CHECK(
             esp_timer_delete(handle_)
         );
