@@ -32,14 +32,7 @@ public:
 
     ~Timer()
     {
-        if(handle_ != nullptr)
-        {
-            stop();
-
-            ESP_ERROR_CHECK(
-                esp_timer_delete(handle_)
-            );
-        }
+        shutdown();
     }
 
     void startPeriodic(uint64_t intervalUs)
@@ -75,6 +68,19 @@ public:
     bool isRunning() const 
     {
         return esp_timer_is_active(handle_);
+    }
+
+    void shutdown()
+    {
+        if(handle_ == nullptr){ return; }
+
+        stop();
+        \
+        ESP_ERROR_CHECK(
+            esp_timer_delete(handle_)
+        );
+
+        handle_ = nullptr;
     }
 
 private:

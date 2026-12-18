@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+
 #include "hal/Gpio.hpp"
 #include "core/Event.hpp"
 
@@ -9,13 +12,20 @@
 #include "esp_timer.h"
 #include "esp_check.h"
 
+#include "core/EventQueue.hpp"
+
+static_assert(
+    std::atomic<uint32_t>::is_always_lock_free,
+    "Device generation must be lock-free"
+);
+
 class Button
 {
 public:
     using Callback = void (*)(void*);
 
     Button(gpio_num_t pin,
-            QueueHandle_t queue,
+            EventQueue& queue,
             Callback callback,
             void* context = nullptr,
             uint32_t debounceMs = 30)
@@ -36,16 +46,10 @@ public:
             esp_timer_create(&args, &debounceTimer_)
         );
 
-        ESP_ERROR_CHECK(
-            gpio_set_intr_type(pin_, GPIO_INTR_ANYEDGE)
-        );
-
-        ESP_ERROR_CHECK(
-            gpio_isr_handler_add(
-                pin_,
-                &Button::isrHandler,
-                this
-            )
+        gpio_.attachInterrupt(
+            GPIO_INTR_ANYEDGE,
+            &Button::isrHandler,
+            this
         );
     }
 
@@ -54,57 +58,182 @@ public:
 
     ~Button()
     {
-        ESP_ERROR_CHECK(gpio_isr_handler_remove(pin_));
+        stop();
 
-        if(esp_timer_is_active(debounceTimer_))
+        if(debounceTimer_ != nullptr)
         {
-            ESP_ERROR_CHECK(esp_timer_stop(debounceTimer_));
-        }
+            ESP_ERROR_CHECK(
+                esp_timer_delete(debounceTimer_)
+            );
 
-        ESP_ERROR_CHECK(esp_timer_delete(debounceTimer_));
+            debounceTimer_ = nullptr;
+        }
     }
 
-    void handleEvent(EventType type)
+    void handleEvent(const Event& event)
     {
-        if (type == EventType::ButtonEdge)
+        if(!active_)
         {
-            if(!debouncing_)
-            {
-                debouncing_ = true;
+            return;
+        }
 
+        if(event.sourceId != id_) { return; }
+
+        if(event.generation != generation()) { return; }
+
+        if (event.type == EventType::ButtonEdge)
+        {
+            // Stop the existing debounce timer.
+            if (esp_timer_is_active(debounceTimer_))
+            {
                 ESP_ERROR_CHECK(
-                    esp_timer_start_once(
-                        debounceTimer_,
-                        debounceUs_
-                    )
+                    esp_timer_stop(debounceTimer_)
                 );
             }
+
+            // Record when this edge was processed.
+            lastEdgeUs_ = esp_timer_get_time();
+            debouncing_ = true;
+
+            // Restart debounce timer
+            ESP_ERROR_CHECK(
+                esp_timer_start_once(
+                    debounceTimer_,
+                    debounceUs_
+                )
+            );
 
             return;
         }
 
-        if (type == EventType::ButtonCheck)
+        if (event.type == EventType::ButtonCheck)
         {
-            // With pull-up enabled, LOW means pressed.
+            if(!debouncing_)
+            {
+                return;
+            }
+
+            // Ignore stale timeout events.
+            int64_t elapsed = esp_timer_get_time() - lastEdgeUs_;
+
+            if (elapsed < static_cast<int64_t>(debounceUs_))
+            {
+                // Wait for the remaining debounce interval.
+                if (!esp_timer_is_active(debounceTimer_))
+                {
+                    ESP_ERROR_CHECK(
+                        esp_timer_start_once(
+                            debounceTimer_,
+                            debounceUs_ - elapsed
+                        )
+                    );
+                }
+
+                return;
+            }
+
             bool pressed = !gpio_.read();
 
-            if (pressed && !wasPressed_)
+            if (pressed != wasPressed_)
             {
-                wasPressed_ = true;
+                wasPressed_ = pressed;
 
-                if (callback_)
+                if(pressed && callback_)
                 {
                     callback_(context_);
                 }
             }
-            else if (!pressed)
-            {
-                wasPressed_ = false;
-            }
-
             debouncing_ = false;
         }
     }
+
+    void recover()
+    {
+        if(!active_) { return; }
+        const bool pressed = !gpio_.read();
+
+        // If a debounce is in progress, check whether
+        // enough time has elapsed to accept the state.
+        if(debouncing_)
+        {
+            const int64_t elapsed =
+                esp_timer_get_time() - lastEdgeUs_;
+
+            if(elapsed >= static_cast<int64_t>(debounceUs_))
+            {
+                if (pressed != wasPressed_)
+                {
+                    wasPressed_ = pressed;
+
+                    if(pressed && callback_)
+                    {
+                        callback_(context_);
+                    }
+                }
+
+                debouncing_ = false;
+            }
+            return;
+        }
+
+        // Detect a transition that might have been missed
+        // because its interrupt event was dropped.
+        if(pressed != wasPressed_)
+        {
+            lastEdgeUs_ = esp_timer_get_time();
+            debouncing_ = true;
+        
+        if(esp_timer_is_active(debounceTimer_))
+        {
+            ESP_ERROR_CHECK(
+                esp_timer_stop(debounceTimer_)
+            );
+        }
+
+        ESP_ERROR_CHECK(
+            esp_timer_start_once(
+                debounceTimer_,
+                debounceUs_
+            )
+        );
+        }
+    }
+
+    void stop()
+    {
+        if(!active_) { return; }
+
+        active_ = false;
+
+        // Disable and remove the GPIO interrupt handler.
+        gpio_.detachInterrupt();
+
+        generation_.fetch_add(
+            1,
+            std::memory_order_relaxed
+        );
+
+        // Stop the debounce timer.
+        if(debounceTimer_ != nullptr &&
+            esp_timer_is_active(debounceTimer_))
+        {
+            ESP_ERROR_CHECK(
+                esp_timer_stop(debounceTimer_)
+            );
+        }
+
+        debouncing_ = false;
+    }
+
+    uint32_t id() const { return id_; }
+
+    uint32_t generation() const
+    {
+        return generation_.load(
+            std::memory_order_relaxed
+        );
+    }
+
 private:
     static void isrHandler(void* arg)
     {
@@ -112,16 +241,15 @@ private:
 
         Event event{
             EventType::ButtonEdge,
-            button
+            button->id_,
+            button->generation_.load(
+                std::memory_order_relaxed
+            )
         };
 
         BaseType_t taskWoken = pdFALSE;
 
-        xQueueSendFromISR(
-            button->queue_,
-            &event,
-            &taskWoken
-        );
+        button->queue_.sendFromISR(event, &taskWoken);
 
         if (taskWoken == pdTRUE)
         {
@@ -135,20 +263,19 @@ private:
         
         Event event{
             EventType::ButtonCheck,
-            button
+            button->id_,
+            button->generation_.load(
+                std::memory_order_relaxed
+            )
         };
 
-        xQueueSend(
-            button->queue_,
-            &event,
-            0
-        );
+        button->queue_.send(event);
     }
 
     Gpio gpio_;
     gpio_num_t pin_;
 
-    QueueHandle_t queue_;
+    EventQueue& queue_;
 
     Callback callback_;
     void* context_;
@@ -159,4 +286,10 @@ private:
 
     bool debouncing_ = false;
     bool wasPressed_ = false;
+
+    int64_t lastEdgeUs_ = 0;
+    bool active_ = true;
+
+    uint32_t id_ = 1;
+    std::atomic<uint32_t> generation_{1};
 };

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 enum class EventType
 {
     ButtonEdge,
@@ -10,5 +12,6 @@ enum class EventType
 struct Event
 {
     EventType type;
-    void* source;
+    uint32_t sourceId;
+    uint32_t generation;
 };

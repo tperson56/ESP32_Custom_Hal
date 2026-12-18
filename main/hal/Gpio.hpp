@@ -52,10 +52,7 @@ public:
 
     ~Gpio()
     {
-        if (interrupt_registered_)
-        {
-            ESP_ERROR_CHECK(gpio_isr_handler_remove(pin_));
-        }
+        detachInterrupt();
     }
 
         void write(bool state)
@@ -86,41 +83,59 @@ public:
             write(false);
         }
 
-        // Requires gpio_install_isr_service() first.
-        void enableFallingInterrupt(TaskHandle_t task)
+        using InterruptCallback = void (*)(void*);
+
+        void attachInterrupt(
+            gpio_int_type_t trigger,
+            InterruptCallback callback,
+            void* context)
         {
-            ESP_ERROR_CHECK(gpio_set_intr_type(
-                pin_, GPIO_INTR_NEGEDGE
-            ));
+            configASSERT(mode_ == Mode::Input);
+            configASSERT(callback != nullptr);
+            configASSERT(!interrupt_registered_);
 
-            task_ = task;
+            ESP_ERROR_CHECK(
+                gpio_set_intr_type(pin_, trigger)
+            );
 
-            ESP_ERROR_CHECK(gpio_isr_handler_add(
-                pin_, &Gpio::isrHandler, this
-            ));
+            ESP_ERROR_CHECK(
+                gpio_set_intr_type(pin_, trigger)
+            );
+
+            ESP_ERROR_CHECK(
+                gpio_isr_handler_add(
+                    pin_,
+                    callback,
+                    context
+                )
+            );
 
             interrupt_registered_ = true;
         }
-    private:
-        static void isrHandler(void* arg)
+
+        void detachInterrupt()
         {
-            auto* gpio = static_cast<Gpio*>(arg);
+            if(!interrupt_registered_)
+            {
+                return;
+            }
 
-            BaseType_t task_woken = pdFALSE;
+            ESP_ERROR_CHECK(gpio_intr_disable(pin_));
 
-            vTaskNotifyGiveFromISR(
-                gpio->task_,
-                &task_woken
+            ESP_ERROR_CHECK(
+                gpio_isr_handler_remove(pin_)
             );
 
-            if (task_woken == pdTRUE)
-            {
-                portYIELD_FROM_ISR();
-            }
+            interrupt_registered_ = false;
+
+            ESP_ERROR_CHECK(
+                gpio_set_intr_type(pin_, GPIO_INTR_DISABLE)
+            );
         }
+
+    private:
         gpio_num_t pin_;
         Mode mode_;
 
-        TaskHandle_t task_ = nullptr;
         bool interrupt_registered_ = false;
 };

@@ -25,23 +25,20 @@ void onButtonPressed(void* context)
 // Runs in the ESP timer task.
 void onTimerTick(void* context)
 {
-    QueueHandle_t queue =
-        static_cast<QueueHandle_t>(context);
+    auto* queue = static_cast<EventQueue*>(context);
 
     Event event{
         EventType::TimerTick,
-        nullptr
+        0,
+        0
     };
 
-    xQueueSend(queue, &event, 0);
+    queue->send(event);
 }
 
 extern "C" void app_main(void)
 {
-    QueueHandle_t eventQueue =
-        xQueueCreate(32, sizeof(Event));
-
-    configASSERT(eventQueue != nullptr);
+    EventQueue eventQueue(32);
 
     // Install GPIO ISR service once.
     esp_err_t err = gpio_install_isr_service(0);
@@ -63,7 +60,7 @@ extern "C" void app_main(void)
     Timer heartbeat(
         "heartbeat",
         onTimerTick,
-        eventQueue
+        &eventQueue
     );
 
     heartbeat.startPeriodic(1000000);
@@ -74,22 +71,19 @@ extern "C" void app_main(void)
 
     while (true)
     {
-        if (xQueueReceive(
-            eventQueue,
-            &event,
-            portMAX_DELAY) == pdTRUE)
+        if (eventQueue.receive(
+            event,
+            pdMS_TO_TICKS(20)))
         {
             switch (event.type)
             {
                 case EventType::ButtonEdge:
                 case EventType::ButtonCheck:
                 {
-                    auto* source = 
-                        static_cast<Button*>(event.source);
-                    
-                    if (source != nullptr)
+                    if (event.sourceId == button.id() &&
+                        event.generation == button.generation())
                     {
-                        source->handleEvent(event.type);
+                        button.handleEvent(event);
                     }
 
                     break;
@@ -101,6 +95,34 @@ extern "C" void app_main(void)
                     break;
                 }
             }
+            button.recover();
+
+            static uint32_t previousDropped = 0;
+
+            const uint32_t dropped =
+                eventQueue.droppedTask() +
+                eventQueue.droppedISR();
+            
+            if(dropped != previousDropped)
+            {
+                printf(
+                    "WARNING: Dropped events: %lu\n",
+                    static_cast<unsigned long>(dropped)
+                );
+
+                previousDropped = dropped;
+            }
+        }
+
+        static uint32_t previousDropped = 0;
+
+        uint32_t dropped = eventQueue.droppedTask() + eventQueue.droppedISR();
+
+        if(dropped != previousDropped)
+        {
+            printf("WARNING: Dropped events: %lu\n", static_cast<unsigned long>(dropped));
+
+            previousDropped = dropped;
         }
 
     }
