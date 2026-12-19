@@ -5,34 +5,13 @@
 class Led
 {
 public:
-    explicit Led(gpio_num_t pin)
-        : gpio_(pin, Gpio::Mode::Output)
-    {
-        off();
-    }
+    explicit Led(gpio_num_t pin);
 
-    void on()
-    {
-        state_ = true;
-        gpio_.write(state_);
-    }
+    void on();
+    void off();
+    void toggle();
 
-    void off()
-    {
-        state_ = false;
-        gpio_.write(state_);
-    }
-
-    void toggle()
-    {
-        state_ = !state_;
-        gpio_.write(state_);
-    }
-
-    bool isOn() const
-    {
-        return state_;
-    }
+    bool isOn() const;
 
 private:
     Gpio gpio_;

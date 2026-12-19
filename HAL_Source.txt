@@ -1,0 +1,1021 @@
+DeviceRegistry.hpp
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "core/Event.hpp"
+#include "drivers/Button.hpp"
+
+class DeviceRegistry
+{
+    public:
+        static constexpr size_t MaxDevices = 8;
+
+        DeviceRegistry() = default;
+
+        DeviceRegistry(const DeviceRegistry&) = delete;
+        DeviceRegistry& operator=(const DeviceRegistry&) = delete;
+
+        bool registerButton(Button& button)
+        {
+            if(findButton(button.id()) != nullptr)
+            {
+                return false;
+            }
+
+            for(auto& entry : entries_)
+            {
+                if(entry == nullptr)
+                {
+                    entry = &button;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        bool unregisterButton(uint32_t id)
+        {
+            for(auto& entry : entries_)
+            {
+                if(entry != nullptr && entry->id() == id)
+                {
+                    entry = nullptr;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        bool dispatch(const Event& event)
+        {
+            if(event.type != EventType::ButtonEdge &&
+                event.type != EventType::ButtonCheck)
+            {
+                ++rejectedEvents_;
+                return false;
+            }
+
+            Button* button = findButton(event.sourceId);
+
+            if(button == nullptr ||
+                button->generation() != event.generation)
+            {
+                ++rejectedEvents_;
+                return false;
+            }
+
+            button->handleEvent(event);
+
+            ++dispatchedEvents_;
+
+            return true;
+        }
+
+        uint32_t rejectedEvents() const { return rejectedEvents_; }
+
+        uint32_t dispatchedEvents() const { return dispatchedEvents_; }
+
+    private:
+        
+        Button* findButton(uint32_t id)
+        {
+            for(auto* entry : entries_)
+            {
+                if(entry != nullptr && entry->id() == id)
+                {
+                    return entry;
+                }
+            }
+
+            return nullptr;
+        }
+
+        Button* entries_[MaxDevices] = {};
+
+        uint32_t rejectedEvents_ = 0;
+        uint32_t dispatchedEvents_ = 0;
+};
+
+Event.hpp
+
+#pragma once
+
+#include <cstdint>
+
+enum class EventType
+{
+    ButtonEdge,
+    ButtonCheck,
+    TimerTick
+};
+
+struct Event
+{
+    EventType type;
+    uint32_t sourceId;
+    uint32_t generation;
+};
+
+EventQueue.hpp
+
+#pragma once
+
+#include <atomic>
+
+static_assert(
+    std::atomic<uint32_t>::is_always_lock_free,
+    "ISR drop counters must be lock-free"
+);
+
+#include <cstdint>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+
+#include "core/Event.hpp"
+
+class EventQueue
+{
+public:
+    explicit EventQueue(UBaseType_t capacity = 32)
+    {
+        queue_ = xQueueCreate(capacity, sizeof(Event));
+        configASSERT(queue_ != nullptr);
+    }
+
+    EventQueue(const EventQueue&) = delete;
+    EventQueue& operator=(const EventQueue&) = delete;
+
+    ~EventQueue()
+    {
+        vQueueDelete(queue_);
+    }
+
+    bool send(const Event& event)
+    {
+        if(xQueueSend(queue_, &event, 0) == pdPASS)
+        {
+            return true;
+        }
+
+        // Count task-context failures.
+        droppedTask_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    bool sendFromISR(const Event& event, BaseType_t* taskWoken)
+    {
+        if(xQueueSendFromISR(queue_, &event, taskWoken) == pdPASS)
+        {
+            return true;
+        }
+
+        // ISR-side failures are counted separately.
+        droppedISR_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    bool receive(Event& event, TickType_t timeout)
+    {
+        return xQueueReceive(queue_, &event, timeout) == pdPASS;
+    }
+
+    uint32_t droppedTask() const
+    {
+        return droppedTask_.load(
+            std::memory_order_relaxed
+        );
+    }
+
+    uint32_t droppedISR() const
+    {
+        return droppedISR_.load(
+            std::memory_order_relaxed
+        );
+    }
+
+private:
+    QueueHandle_t queue_ = nullptr;
+
+    std::atomic<uint32_t> droppedTask_{0};
+    std::atomic<uint32_t> droppedISR_{0};
+};
+
+Button.cpp
+
+// Not yet implemented
+
+Button.hpp
+
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+
+#include "hal/Gpio.hpp"
+#include "core/Event.hpp"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+
+#include "esp_timer.h"
+#include "esp_check.h"
+
+#include "core/EventQueue.hpp"
+
+static_assert(
+    std::atomic<uint32_t>::is_always_lock_free,
+    "Device generation must be lock-free"
+);
+
+class Button
+{
+public:
+    using Callback = void (*)(void*);
+
+    Button(gpio_num_t pin,
+            EventQueue& queue,
+            Callback callback,
+            void* context = nullptr,
+            uint32_t debounceMs = 30)
+        : gpio_(pin, Gpio::Mode::Input, Gpio::Pull::Up),
+          pin_(pin),
+          queue_(queue),
+          callback_(callback),
+          context_(context),
+          debounceUs_(static_cast<uint64_t>(debounceMs) * 1000)
+    {
+        esp_timer_create_args_t args = {};
+        args.callback = &Button::debounceCallback;
+        args.arg = &callbackContext_;
+        args.dispatch_method = ESP_TIMER_TASK;
+        args.name = "button_debounce";
+
+        ESP_ERROR_CHECK(
+            esp_timer_create(&args, &debounceTimer_)
+        );
+
+        callbackContext_.queue = &queue_;
+        callbackContext_.deviceId = id_;
+
+        callbackContext_.generation.store(
+            generation(),
+            std::memory_order_relaxed
+        );
+
+        callbackContext_.enabled.store(
+            true,
+            std::memory_order_release
+        );
+
+        gpio_.attachInterrupt(
+            GPIO_INTR_ANYEDGE,
+            &Button::isrHandler,
+            &callbackContext_
+        );
+    }
+
+    Button(const Button&) = delete;
+    Button& operator=(const Button&) = delete;
+
+    ~Button()
+    {
+        stop();
+
+        if(debounceTimer_ != nullptr)
+        {
+            ESP_ERROR_CHECK(
+                esp_timer_delete(debounceTimer_)
+            );
+
+            debounceTimer_ = nullptr;
+        }
+    }
+
+    void handleEvent(const Event& event)
+    {
+        if(!active_)
+        {
+            return;
+        }
+
+        if(event.sourceId != id_) { return; }
+
+        if(event.generation != generation()) { return; }
+
+        if (event.type == EventType::ButtonEdge)
+        {
+            // Stop the existing debounce timer.
+            if (esp_timer_is_active(debounceTimer_))
+            {
+                ESP_ERROR_CHECK(
+                    esp_timer_stop(debounceTimer_)
+                );
+            }
+
+            // Record when this edge was processed.
+            lastEdgeUs_ = esp_timer_get_time();
+            debouncing_ = true;
+
+            // Restart debounce timer
+            ESP_ERROR_CHECK(
+                esp_timer_start_once(
+                    debounceTimer_,
+                    debounceUs_
+                )
+            );
+
+            return;
+        }
+
+        if (event.type == EventType::ButtonCheck)
+        {
+            if(!debouncing_)
+            {
+                return;
+            }
+
+            // Ignore stale timeout events.
+            int64_t elapsed = esp_timer_get_time() - lastEdgeUs_;
+
+            if (elapsed < static_cast<int64_t>(debounceUs_))
+            {
+                // Wait for the remaining debounce interval.
+                if (!esp_timer_is_active(debounceTimer_))
+                {
+                    ESP_ERROR_CHECK(
+                        esp_timer_start_once(
+                            debounceTimer_,
+                            debounceUs_ - elapsed
+                        )
+                    );
+                }
+
+                return;
+            }
+
+            bool pressed = !gpio_.read();
+
+            if (pressed != wasPressed_)
+            {
+                wasPressed_ = pressed;
+
+                if(pressed && callback_)
+                {
+                    callback_(context_);
+                }
+            }
+            debouncing_ = false;
+        }
+    }
+
+    void recover()
+    {
+        if(!active_) { return; }
+        const bool pressed = !gpio_.read();
+
+        // If a debounce is in progress, check whether
+        // enough time has elapsed to accept the state.
+        if(debouncing_)
+        {
+            const int64_t elapsed =
+                esp_timer_get_time() - lastEdgeUs_;
+
+            if(elapsed >= static_cast<int64_t>(debounceUs_))
+            {
+                if (pressed != wasPressed_)
+                {
+                    wasPressed_ = pressed;
+
+                    if(pressed && callback_)
+                    {
+                        callback_(context_);
+                    }
+                }
+
+                debouncing_ = false;
+            }
+            return;
+        }
+
+        // Detect a transition that might have been missed
+        // because its interrupt event was dropped.
+        if(pressed != wasPressed_)
+        {
+            lastEdgeUs_ = esp_timer_get_time();
+            debouncing_ = true;
+        
+        if(esp_timer_is_active(debounceTimer_))
+        {
+            ESP_ERROR_CHECK(
+                esp_timer_stop(debounceTimer_)
+            );
+        }
+
+        ESP_ERROR_CHECK(
+            esp_timer_start_once(
+                debounceTimer_,
+                debounceUs_
+            )
+        );
+        }
+    }
+
+    void stop()
+    {
+        if(!active_) { return; }
+
+        active_ = false;
+
+        // Prevent callbacks from publishing new events.
+        callbackContext_.enabled.store(
+            false,
+            std::memory_order_release
+        );
+
+        // Invalidate events belonging to this registration.
+        const uint32_t nextGeneration =
+            generation_.fetch_add(
+                1,
+                std::memory_order_relaxed
+            ) + 1;
+        
+        callbackContext_.generation.store(
+            nextGeneration,
+            std::memory_order_relaxed
+        );
+
+        // Disable and remove the GPIO interrupt handler.
+        gpio_.detachInterrupt();
+
+        // Stop the debounce timer.
+        if(debounceTimer_ != nullptr &&
+            esp_timer_is_active(debounceTimer_))
+        {
+            ESP_ERROR_CHECK(
+                esp_timer_stop(debounceTimer_)
+            );
+        }
+
+        debouncing_ = false;
+    }
+
+    uint32_t id() const { return id_; }
+
+    uint32_t generation() const
+    {
+        return generation_.load(
+            std::memory_order_relaxed
+        );
+    }
+
+private:
+    static void isrHandler(void* arg)
+    {
+        auto* context = static_cast<CallbackContext*>(arg);
+
+        if(!context->enabled.load(
+            std::memory_order_acquire))
+        {
+            return;
+        }
+
+        Event event{
+            EventType::ButtonEdge,
+            context->deviceId,
+            context->generation.load(
+                std::memory_order_relaxed
+            )
+        };
+
+        BaseType_t taskWoken = pdFALSE;
+
+        context->queue->sendFromISR(event, &taskWoken);
+
+        if (taskWoken == pdTRUE)
+        {
+            portYIELD_FROM_ISR();
+        }
+    }
+
+    static void debounceCallback(void* arg)
+    {
+        auto* context = static_cast<CallbackContext*>(arg);
+
+        if(!context->enabled.load(
+            std::memory_order_acquire))
+            {
+                return;
+            }
+        
+        Event event{
+            EventType::ButtonCheck,
+            context->deviceId,
+            context->generation.load(
+                std::memory_order_relaxed
+            )
+        };
+
+        context->queue->send(event);
+    }
+
+    struct CallbackContext
+    {
+        EventQueue* queue = nullptr;
+        uint32_t deviceId = 0;
+
+        std::atomic<uint32_t> generation{1};
+        std::atomic<bool> enabled{false};
+    };
+
+    Gpio gpio_;
+    gpio_num_t pin_;
+
+    EventQueue& queue_;
+
+    Callback callback_;
+    void* context_;
+
+    esp_timer_handle_t debounceTimer_ = nullptr;
+
+    uint64_t debounceUs_;
+
+    bool debouncing_ = false;
+    bool wasPressed_ = false;
+
+    int64_t lastEdgeUs_ = 0;
+    bool active_ = true;
+
+    uint32_t id_ = 1;
+    std::atomic<uint32_t> generation_{1};
+
+    CallbackContext callbackContext_;
+};
+
+Led.cpp
+
+// Not yet implemented
+
+Led.hpp
+
+#pragma once
+
+#include "hal/Gpio.hpp"
+
+class Led
+{
+public:
+    explicit Led(gpio_num_t pin)
+        : gpio_(pin, Gpio::Mode::Output)
+    {
+        off();
+    }
+
+    void on()
+    {
+        state_ = true;
+        gpio_.write(state_);
+    }
+
+    void off()
+    {
+        state_ = false;
+        gpio_.write(state_);
+    }
+
+    void toggle()
+    {
+        state_ = !state_;
+        gpio_.write(state_);
+    }
+
+    bool isOn() const
+    {
+        return state_;
+    }
+
+private:
+    Gpio gpio_;
+    bool state_ = false;
+};
+
+Gpio.cpp
+
+// not yet implemented
+
+Gpio.hpp
+
+#pragma once
+
+#include "driver/gpio.h"
+#include "esp_check.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+class Gpio
+{
+public:
+
+    enum class Mode
+    {
+        Input,
+        Output
+    };
+
+    enum class Pull
+    {
+        None,
+        Up,
+        Down
+    };
+    Gpio(gpio_num_t pin,
+            Mode mode = Mode::Output,
+            Pull pull = Pull::None)
+            : pin_(pin),
+              mode_(mode)
+    {
+        gpio_config_t config = {};
+
+        config.pin_bit_mask = 1ULL << pin_;
+
+        config.mode = 
+            mode == Mode::Output ? GPIO_MODE_OUTPUT : GPIO_MODE_INPUT;
+
+        config.pull_up_en = 
+            pull == Pull::Up ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+
+        config.pull_down_en =
+            pull == Pull::Down ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE;
+
+        config.intr_type = GPIO_INTR_DISABLE;
+
+        ESP_ERROR_CHECK(gpio_config(&config));
+    
+    }
+    
+    // Prevent two objects from owning the same GPIO handler.
+    Gpio(const Gpio&) = delete;
+    Gpio& operator=(const Gpio&) = delete;
+
+    ~Gpio()
+    {
+        detachInterrupt();
+    }
+
+        void write(bool state)
+        {
+            if (mode_ == Mode::Output)
+            {
+                ESP_ERROR_CHECK(gpio_set_level(pin_, state ? 1 : 0));
+            }
+        }
+
+        bool read() const
+        {
+            if(mode_ != Mode::Input)
+            {
+                return false;
+            }
+
+            return gpio_get_level(pin_) == 1;
+        }
+
+        void high()
+        {
+            write(true);
+        }
+
+        void low()
+        {
+            write(false);
+        }
+
+        using InterruptCallback = void (*)(void*);
+
+        void attachInterrupt(
+            gpio_int_type_t trigger,
+            InterruptCallback callback,
+            void* context)
+        {
+            configASSERT(mode_ == Mode::Input);
+            configASSERT(callback != nullptr);
+            configASSERT(!interrupt_registered_);
+
+            ESP_ERROR_CHECK(
+                gpio_set_intr_type(pin_, trigger)
+            );
+
+            ESP_ERROR_CHECK(
+                gpio_set_intr_type(pin_, trigger)
+            );
+
+            ESP_ERROR_CHECK(
+                gpio_isr_handler_add(
+                    pin_,
+                    callback,
+                    context
+                )
+            );
+
+            interrupt_registered_ = true;
+        }
+
+        void detachInterrupt()
+        {
+            if(!interrupt_registered_)
+            {
+                return;
+            }
+
+            ESP_ERROR_CHECK(gpio_intr_disable(pin_));
+
+            ESP_ERROR_CHECK(
+                gpio_isr_handler_remove(pin_)
+            );
+
+            interrupt_registered_ = false;
+
+            ESP_ERROR_CHECK(
+                gpio_set_intr_type(pin_, GPIO_INTR_DISABLE)
+            );
+        }
+
+    private:
+        gpio_num_t pin_;
+        Mode mode_;
+
+        bool interrupt_registered_ = false;
+};
+
+Timer.cpp
+
+#include "hal/Timer.hpp"
+
+#include "esp_check.h"
+
+Timer::Timer(
+    const char* name,
+    Callback callback,
+    void* context)
+{
+    esp_timer_create_args_t args = {};
+
+    args.callback = callback;
+    args.arg = context;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = name;
+
+    ESP_ERROR_CHECK(
+        esp_timer_create(&args, &handle_)
+    );
+}
+
+Timer::~Timer()
+{
+    shutdown();
+}
+
+void Timer::startPeriodic(uint64_t intervalUs)
+{
+    ESP_ERROR_CHECK(
+        esp_timer_start_periodic(
+            handle_,
+            intervalUs
+        )
+    );
+}
+
+void Timer::startOnce(uint64_t delayUs)
+{
+    ESP_ERROR_CHECK(
+        esp_timer_start_once(
+            handle_,
+            delayUs
+        )
+    );
+}
+
+void Timer::stop()
+{
+    if(handle_ != nullptr &&
+        esp_timer_is_active(handle_))
+        {
+            ESP_ERROR_CHECK(
+                esp_timer_stop(handle_)
+            );
+        }
+}
+
+void Timer::shutdown()
+{
+    if(handle_ == nullptr) { return; }
+
+    stop();
+
+    ESP_ERROR_CHECK(
+        esp_timer_delete(handle_)
+    );
+
+    handle_ = nullptr;
+}
+
+bool Timer::isRunning() const{
+    return handle_ != nullptr && esp_timer_is_active(handle_);
+}
+
+Timer.hpp
+
+#pragma once
+
+#include <cstdint>
+
+#include "esp_timer.h"
+#include "esp_check.h"
+
+class Timer
+{
+public:
+    using Callback = void (*)(void*);
+
+    Timer(const char* name,
+          Callback callback,
+          void* context = nullptr);
+    
+    ~Timer();
+
+    Timer(const Timer&) = delete;
+    Timer& operator=(const Timer&) = delete;
+
+    Timer(Timer&&) = delete;
+    Timer& operator=(Timer&&) = delete;
+
+    void startPeriodic(uint64_t intervalUs);
+    void startOnce(uint64_t delayUs);
+
+    void stop();
+    void shutdown();
+
+    bool isRunning() const;
+
+private:
+    esp_timer_handle_t handle_ = nullptr;
+};
+
+CMakeLists.txt
+
+idf_component_register(
+    SRCS "main.cpp"
+    INCLUDE_DIRS "."
+    PRIV_REQUIRES
+        esp_driver_gpio
+        esp_timer
+    )
+
+main.cpp
+
+#include <stdio.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+
+#include "core/Event.hpp"
+
+#include "hal/Timer.hpp"
+
+#include "drivers/Led.hpp"
+#include "drivers/Button.hpp"
+
+#include "core/DeviceRegistry.hpp"
+
+
+// Runs in task context, not interrupt context.
+void onButtonPressed(void* context)
+{
+    auto* led = static_cast<Led*>(context);
+
+    led->toggle();
+
+    printf("Button pressed! LED: %s\n",
+            led->isOn() ? "ON" : "OFF");
+}
+
+// Runs in the ESP timer task.
+void onTimerTick(void* context)
+{
+    auto* queue = static_cast<EventQueue*>(context);
+
+    Event event{
+        EventType::TimerTick,
+        0,
+        0
+    };
+
+    queue->send(event);
+}
+
+extern "C" void app_main(void)
+{
+    EventQueue eventQueue(32);
+
+    // Install GPIO ISR service once.
+    esp_err_t err = gpio_install_isr_service(0);
+
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
+    {
+        ESP_ERROR_CHECK(err);
+    }
+
+    Led led(GPIO_NUM_18);
+
+    Button button(
+        GPIO_NUM_19,
+        eventQueue,
+        onButtonPressed,
+        &led
+    );
+
+    DeviceRegistry registry;
+
+    configASSERT(
+        registry.registerButton(button)
+    );
+
+    Timer heartbeat(
+        "heartbeat",
+        onTimerTick,
+        &eventQueue
+    );
+
+    heartbeat.startPeriodic(1000000);
+
+    printf("Application started\n");
+
+    Event event;
+
+    while (true)
+    {
+        if (eventQueue.receive(
+            event,
+            pdMS_TO_TICKS(20)))
+        {
+            switch (event.type)
+            {
+                case EventType::ButtonEdge:
+                case EventType::ButtonCheck:
+                {
+                    registry.dispatch(event);
+                    break;
+                }
+
+                case EventType::TimerTick:
+                {
+                    printf("Heartbeat\n");
+                    break;
+                }
+            }
+            button.recover();
+
+            static uint32_t previousDropped = 0;
+
+            const uint32_t dropped =
+                eventQueue.droppedTask() +
+                eventQueue.droppedISR();
+            
+            if(dropped != previousDropped)
+            {
+                printf(
+                    "WARNING: Dropped events: %lu\n",
+                    static_cast<unsigned long>(dropped)
+                );
+
+                previousDropped = dropped;
+            }
+        }
+
+        static uint32_t previousDropped = 0;
+
+        uint32_t dropped = eventQueue.droppedTask() + eventQueue.droppedISR();
+
+        if(dropped != previousDropped)
+        {
+            printf("WARNING: Dropped events: %lu\n", static_cast<unsigned long>(dropped));
+
+            previousDropped = dropped;
+        }
+
+    }
+    
+}
+
+void stopButton(
+    Button& button,
+    DeviceRegistry& registry)
+{
+    button.stop();
+    registry.unregisterButton(button.id());
+}
