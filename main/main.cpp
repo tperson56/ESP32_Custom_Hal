@@ -11,6 +11,7 @@
 #include "drivers/Button.hpp"
 
 #include "core/DeviceRegistry.hpp"
+#include "hal/GpTimer.hpp"
 
 
 // Runs in task context, not interrupt context.
@@ -36,6 +37,24 @@ void onTimerTick(void* context)
     };
 
     queue->send(event);
+}
+
+bool onGpTimerAlarm(void* context)
+{
+    auto* queue = static_cast<EventQueue*>(context);
+
+    Event event{
+        EventType::TimerTick, 0,0
+    };
+
+    BaseType_t taskWoken = pdFALSE;
+
+    queue->sendFromISR(
+        event,
+        &taskWoken
+    );
+
+    return taskWoken == pdTRUE;
 }
 
 extern "C" void app_main(void)
@@ -72,7 +91,14 @@ extern "C" void app_main(void)
         &eventQueue
     );
 
-    heartbeat.startPeriodic(1000000);
+    //heartbeat.startPeriodic(1000000);
+    GpTimer hardwareTimer(
+        1000000,
+        onGpTimerAlarm,
+        &eventQueue
+    );
+
+    hardwareTimer.startPeriodic(1000000);
 
     printf("Application started\n");
 
