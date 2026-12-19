@@ -53,6 +53,7 @@ extern "C" void app_main(void)
     Led led(GPIO_NUM_18);
 
     Button button(
+        1,
         GPIO_NUM_19,
         eventQueue,
         onButtonPressed,
@@ -77,6 +78,8 @@ extern "C" void app_main(void)
 
     Event event;
 
+    static uint32_t previousDropped = 0;
+
     while (true)
     {
         if (eventQueue.receive(
@@ -100,8 +103,6 @@ extern "C" void app_main(void)
             }
             button.recover();
 
-            static uint32_t previousDropped = 0;
-
             const uint32_t dropped =
                 eventQueue.droppedTask() +
                 eventQueue.droppedISR();
@@ -116,8 +117,6 @@ extern "C" void app_main(void)
                 previousDropped = dropped;
             }
         }
-
-        static uint32_t previousDropped = 0;
 
         uint32_t dropped = eventQueue.droppedTask() + eventQueue.droppedISR();
 
@@ -136,6 +135,9 @@ void stopButton(
     Button& button,
     DeviceRegistry& registry)
 {
+    // Prevent new hardware events.
     button.stop();
+
+    // Remove the button from event dispatch.
     registry.unregisterButton(button.id());
 }

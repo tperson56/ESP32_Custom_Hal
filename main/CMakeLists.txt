@@ -3,7 +3,10 @@ idf_component_register(
          "hal/Gpio.cpp"
          "hal/Timer.cpp"
          "drivers/Led.cpp"
+         "drivers/Button.cpp"
+
     INCLUDE_DIRS "."
+    
     PRIV_REQUIRES
         esp_driver_gpio
         esp_timer
