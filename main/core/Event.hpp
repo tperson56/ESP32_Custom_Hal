@@ -6,7 +6,8 @@ enum class EventType
 {
     ButtonEdge,
     ButtonCheck,
-    TimerTick
+    TimerTick,
+    TimerOnce
 };
 
 struct Event

@@ -36,7 +36,9 @@ public:
     // Stop timer.
     void stop();
 
-    // Check whether timer is running.
+    // Returns true while an alarm is armed.
+    // Does not necessarily indicate whether
+    // the hardware counter is counting.
     bool isRunning() const;
 
 private:
