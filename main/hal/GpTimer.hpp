@@ -64,7 +64,8 @@ private:
     // True while a periodic or one-shot alarm is armed.
     std::atomic<bool> running_{false};
 
-    // Tracks whether the hardware counter has been started.
+    // Tracks whether gptimer_start() succeeded.
+    // Only the application task modifies this var.
     bool started_ = false;
 
     // True for a repeating alarm.

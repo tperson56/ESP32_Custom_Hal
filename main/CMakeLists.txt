@@ -4,6 +4,7 @@ idf_component_register(
          "hal/Timer.cpp"
          "hal/GpTimer.cpp"
          "hal/Pwm.cpp"
+         "hal/Uart.cpp"
          "drivers/Led.cpp"
          "drivers/Button.cpp"
          "drivers/PwmLed.cpp"
@@ -15,5 +16,6 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_gptimer
         esp_driver_ledc
+        esp_driver_uart
         esp_timer
     )

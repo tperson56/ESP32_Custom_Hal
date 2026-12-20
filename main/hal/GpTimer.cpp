@@ -182,8 +182,10 @@ void GpTimer::startOnce(uint64_t delayUs)
     started_ = true;
 }
 
-void GpTimer:: stop()
+void GpTimer::stop()
 {
+    // Prevent the callback from publishing
+    // additional application events.
     running_.store(
         false,
         std::memory_order_release
@@ -214,6 +216,7 @@ bool GpTimer::onAlarm(
     (void)eventData;
 
     auto* instance = static_cast<GpTimer*>(userContext);
+    if(instance == nullptr){ return false; }
 
     if(!instance->running_.load(
         std::memory_order_acquire))
